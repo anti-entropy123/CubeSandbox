@@ -496,6 +496,54 @@ pub enum DeviceManagerError {
 }
 pub type DeviceManagerResult<T> = result::Result<T, DeviceManagerError>;
 
+fn with_pci_resource_snapshot<T>(
+    device_tree: &Mutex<DeviceTree>,
+    id: &str,
+    reserve: impl FnOnce(Option<(PciBdf, Vec<Resource>)>) -> DeviceManagerResult<T>,
+) -> DeviceManagerResult<T> {
+    // Guest BAR relocation enters the device tree with the PCI bus locked.
+    // Release the tree lock before reserving a device ID on that bus.
+    let snapshot = {
+        let tree = device_tree.lock().unwrap();
+        if let Some(node) = tree.get(id) {
+            let bdf = node
+                .pci_bdf
+                .ok_or(DeviceManagerError::MissingDeviceNodePciBdf)?;
+            Some((bdf, node.resources.clone()))
+        } else {
+            None
+        }
+    };
+    reserve(snapshot)
+}
+
+#[cfg(test)]
+mod pci_resource_tests {
+    use super::*;
+
+    #[test]
+    fn device_tree_is_unlocked_during_pci_reservation() {
+        let tree = Mutex::new(DeviceTree::new());
+        let id = "virtio-pci-disk-0";
+        let bdf = PciBdf::new(0, 0, 3, 0);
+        let mut node = DeviceNode::new(id.to_string(), None, None, None);
+        node.pci_bdf = Some(bdf);
+        tree.lock().unwrap().insert(id.to_string(), node);
+
+        for (name, expected) in [(id, Some(bdf)), ("virtio-pci-disk-1", None)] {
+            with_pci_resource_snapshot(&tree, name, |snapshot| {
+                assert!(
+                    tree.try_lock().is_ok(),
+                    "tree held during PCI reservation for {name}"
+                );
+                assert!(snapshot.map(|(bdf, _)| bdf) == expected);
+                Ok(())
+            })
+            .unwrap();
+        }
+    }
+}
+
 const DEVICE_MANAGER_ACPI_SIZE: usize = 0x10;
 
 const TIOCSPTLCK: libc::c_int = 0x4004_5431;
@@ -3892,12 +3940,9 @@ impl DeviceManager {
     ) -> DeviceManagerResult<(u16, PciBdf, Option<Vec<Resource>>)> {
         // Look for the id in the device tree. If it can be found, that means
         // the device is being restored, otherwise it's created from scratch.
-        Ok(
-            if let Some(node) = self.device_tree.lock().unwrap().get(id) {
+        with_pci_resource_snapshot(&self.device_tree, id, |snapshot| {
+            if let Some((pci_device_bdf, resources)) = snapshot {
                 debug!("Restoring virtio-pci {} resources", id);
-                let pci_device_bdf: PciBdf = node
-                    .pci_bdf
-                    .ok_or(DeviceManagerError::MissingDeviceNodePciBdf)?;
                 let pci_segment_id = pci_device_bdf.segment();
 
                 self.pci_segments[pci_segment_id as usize]
@@ -3907,14 +3952,14 @@ impl DeviceManager {
                     .get_device_id(pci_device_bdf.device() as usize)
                     .map_err(DeviceManagerError::GetPciDeviceId)?;
 
-                (pci_segment_id, pci_device_bdf, Some(node.resources.clone()))
+                Ok((pci_segment_id, pci_device_bdf, Some(resources)))
             } else {
                 let pci_device_bdf =
                     self.pci_segments[pci_segment_id as usize].next_device_bdf()?;
 
-                (pci_segment_id, pci_device_bdf, None)
-            },
-        )
+                Ok((pci_segment_id, pci_device_bdf, None))
+            }
+        })
     }
 
     #[cfg(target_arch = "x86_64")]
